@@ -305,11 +305,14 @@ mlir::LogicalResult lowerParallelOps(mlir::func::FuncOp func) {
           "to scf.for");
     }
 
+    // A buffer phase alternates over the iterations an instance runs, which
+    // the scf.for below counts.
     for (auto* user : loop_iv.getUsers()) {
-      if (!mlir::isa<mlir::agen::VectorLoadOp, mlir::agen::VectorStoreOp>(
-              user)) {
+      if (!mlir::isa<mlir::agen::VectorLoadOp, mlir::agen::VectorStoreOp,
+                     mlir::ktdf::BufferPhaseOp>(user)) {
         return parallel_op.emitError(
-            "loop_iv can only be used in agen.vector_load/store operations");
+            "loop_iv can only be used in agen.vector_load/store and "
+            "ktdf.buffer_phase operations");
       }
     }
 
@@ -365,6 +368,7 @@ mlir::LogicalResult lowerParallelOps(mlir::func::FuncOp func) {
     // one.
     llvm::DenseMap<mlir::Operation*, int64_t> adjusted;
     for (auto* user : for_iv.getUsers()) {
+      if (mlir::isa<mlir::ktdf::BufferPhaseOp>(user)) continue;
       assert(
           (mlir::isa<mlir::agen::VectorLoadOp, mlir::agen::VectorStoreOp>(
               user)) &&

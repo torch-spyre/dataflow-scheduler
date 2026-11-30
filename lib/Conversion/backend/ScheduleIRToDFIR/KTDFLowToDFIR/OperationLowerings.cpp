@@ -951,6 +951,11 @@ mlir::LogicalResult scheduler::runOperationLowerings(
     return mlir::failure();
   }
 
+  // A buffer phase over a ktdf.parallel tracks the scf.for it has become.
+  if (mlir::failed(lowerDoubleBuffering(func, mapping))) {
+    return mlir::failure();
+  }
+
   // After all lowering helpers have run, no ktdf or ktdf_lowering op should
   // survive. Use an empty conversion with both dialects marked illegal so any
   // survivor produces an explicit error rather than silently passing through.

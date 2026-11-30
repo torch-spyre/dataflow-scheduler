@@ -312,8 +312,15 @@ mlir::LogicalResult processOneBufferPhasePair(
 mlir::LogicalResult scheduler::lowerDoubleBuffering(
     mlir::func::FuncOp func, mlir::ktdf_arch::Mapping& mapping) {
   while (true) {
+    // A phase over a ktdf.parallel waits until the parallel is an scf.for.
     mlir::ktdf::BufferPhaseOp found = nullptr;
     func.walk([&](mlir::ktdf::BufferPhaseOp bp) {
+      if (!llvm::all_of(bp.getIvs(), [](mlir::Value iv) {
+            auto arg = mlir::dyn_cast<mlir::BlockArgument>(iv);
+            return arg &&
+                   mlir::isa<mlir::scf::ForOp>(arg.getOwner()->getParentOp());
+          }))
+        return mlir::WalkResult::advance();
       found = bp;
       return mlir::WalkResult::interrupt();
     });
