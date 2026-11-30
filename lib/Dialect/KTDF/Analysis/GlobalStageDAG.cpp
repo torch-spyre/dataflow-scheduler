@@ -182,16 +182,24 @@ auto mlir::ktdf::topologicalSortStages(ArrayRef<StageOp> stages,
 
 namespace {
 
-/// Returns the recursive first-in-topo-order root StageOps reachable from
-/// stage. If stage contains no nested PipelineOp, returns {stage}.
-auto getRootStages(StageOp stage) -> SmallVector<StageOp, 4> {
-  PipelineOp nested_pipeline;
-  stage.walk([&](PipelineOp p) {
-    nested_pipeline = p;
-    return WalkResult::interrupt();
+/// Gets the pipelines \p stage runs one after another, in order, leaving out
+/// those nested inside them.
+auto getOuterPipelines(StageOp stage) -> SmallVector<PipelineOp, 2> {
+  SmallVector<PipelineOp, 2> pipelines;
+  stage.walk<WalkOrder::PreOrder>([&](PipelineOp p) {
+    pipelines.push_back(p);
+    return WalkResult::skip();
   });
+  return pipelines;
+}
 
-  if (!nested_pipeline) return {stage};
+/// Returns the recursive first-in-topo-order root StageOps reachable from
+/// stage, taken from the first pipeline it runs. If stage contains no nested
+/// PipelineOp, returns {stage}.
+auto getRootStages(StageOp stage) -> SmallVector<StageOp, 4> {
+  SmallVector<PipelineOp, 2> pipelines = getOuterPipelines(stage);
+  if (pipelines.empty()) return {stage};
+  PipelineOp nested_pipeline = pipelines.front();
 
   llvm::SmallVector<StageOp, 8> inner_stages;
   for (auto& op : nested_pipeline.getBodyRegion().front()) {
@@ -213,15 +221,12 @@ auto getRootStages(StageOp stage) -> SmallVector<StageOp, 4> {
 }
 
 /// Returns the recursive last-in-topo-order leaf StageOps reachable from
-/// stage. If stage contains no nested PipelineOp, returns {stage}.
+/// stage, taken from the last pipeline it runs. If stage contains no nested
+/// PipelineOp, returns {stage}.
 auto getLeafStages(StageOp stage) -> llvm::SmallVector<StageOp, 4> {
-  PipelineOp nested_pipeline;
-  stage.walk([&](PipelineOp p) {
-    nested_pipeline = p;
-    return WalkResult::interrupt();
-  });
-
-  if (!nested_pipeline) return {stage};
+  SmallVector<PipelineOp, 2> pipelines = getOuterPipelines(stage);
+  if (pipelines.empty()) return {stage};
+  PipelineOp nested_pipeline = pipelines.back();
 
   llvm::SmallVector<StageOp, 8> inner_stages;
   for (auto& op : nested_pipeline.getBodyRegion().front()) {
