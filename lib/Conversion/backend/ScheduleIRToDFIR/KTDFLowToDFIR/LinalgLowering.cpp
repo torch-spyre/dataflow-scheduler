@@ -38,6 +38,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -159,12 +160,32 @@ struct LowerLinalgGenericPattern
     // constant tensor (e.g. a dense<0.0>) is converted to an equivalent
     // arith.constant with vector type first so that vectorchain.binary always
     // receives vector-typed operands.
+    //
+    // An input taken from a buffer with bufferization.to_tensor is read with
+    // agen.vector_load, as the buffer-semantics path reads its buffers: a
+    // generic's operands are all tensors or all buffers, so a register a
+    // tensor op reads arrives that way.
     unsigned num_inputs = generic_op.getNumDpsInputs();
+    llvm::SmallVector<mlir::bufferization::ToTensorOp> read_buffers;
     for (auto [block_arg, input] :
          llvm::zip(body.getArguments().take_front(num_inputs),
                    generic_op.getDpsInputs())) {
-      mlir::Value converted =
-          convertConstTensorInputToVector(input, generic_op, rewriter);
+      mlir::Value converted;
+      if (auto to_tensor =
+              input.getDefiningOp<mlir::bufferization::ToTensorOp>()) {
+        auto buffer_type =
+            mlir::dyn_cast<mlir::MemRefType>(to_tensor.getBuffer().getType());
+        mlir::VectorType vec_type =
+            buffer_type ? getFlattenedVectorType(buffer_type) : nullptr;
+        if (!vec_type) return mlir::failure();
+        rewriter.setInsertionPoint(generic_op);
+        converted = scheduler::emitVectorLoad(rewriter, generic_op.getLoc(),
+                                              vec_type, to_tensor.getBuffer());
+        read_buffers.push_back(to_tensor);
+      } else {
+        converted =
+            convertConstTensorInputToVector(input, generic_op, rewriter);
+      }
       rewriter.replaceAllUsesWith(block_arg, converted);
     }
 
@@ -278,6 +299,8 @@ struct LowerLinalgGenericPattern
 
     // Replace the generic op with the yield operand
     rewriter.replaceOp(generic_op, yield_op.getOperand(0));
+    for (auto to_tensor : read_buffers)
+      if (to_tensor->use_empty()) rewriter.eraseOp(to_tensor);
     return mlir::success();
   }
 
