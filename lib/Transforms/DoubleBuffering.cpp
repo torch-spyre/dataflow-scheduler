@@ -30,9 +30,6 @@
 #include "dataflow-scheduler/Dialect/KTDF/Analysis/PipelineScope.h"
 #include "dataflow-scheduler/Dialect/KTDF/KTDF.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/DeviceManager.h"
-#include "dataflow-scheduler/Dialect/KTDFArch/Analysis/NodeLinks.h"
-#include "dataflow-scheduler/Dialect/KTDFArch/Analysis/ResourceKinds.h"
-#include "dataflow-scheduler/Dialect/KTDFArch/KTDFArch.h"
 #include "dataflow-scheduler/Transforms/Passes.h"
 #include "dataflow-scheduler/Utils/SchedulerExtContext.h"
 #include "ktir/Dialect/KTDP/KTDPDialect.h"
@@ -81,44 +78,6 @@ struct CandidateShape {
   mlir::MemRefType memref_ty;
 };
 
-/// Returns true when the on-chip memory \p kind, or the memory it aliases, is
-/// written and read by different units, so one unit can fill one buffer while
-/// another drains the other. A memory one unit both writes and reads, such as a
-/// unit's own register file, gains nothing from a second buffer.
-bool isWrittenAndReadApart(mlir::ktdf_arch::KindAttr kind,
-                           const arch_view::MemoryTree& memory_tree,
-                           const mlir::ktdf_arch::ResourceKinds& kinds) {
-  std::optional<arch_view::MemoryTree::NodeId> id =
-      memory_tree.getNodeIdForMemory(kind);
-  std::optional<arch_view::MemoryTree::MemoryNode> node =
-      id ? memory_tree.getNode(*id) : std::nullopt;
-  if (!node || memory_tree.isGlobalMemory(node->memory_resource)) return false;
-  auto memory =
-      kinds.getInstance<mlir::ktdf_arch::MemoryOp>(node->memory_resource);
-  if (!memory) return false;
-
-  llvm::SmallDenseSet<mlir::Attribute> writers;
-  llvm::SmallDenseSet<mlir::Attribute> readers;
-  const auto add = [](mlir::Value end,
-                      llvm::SmallDenseSet<mlir::Attribute>& units) {
-    auto node = mlir::ktdf_arch::getNode(end);
-    if (node && node.getKind()) units.insert(node.getKind());
-  };
-  mlir::ktdf_arch::visitLinks(
-      llvm::cast<mlir::ktdf_arch::Node>(memory.getOperation()),
-      [&](mlir::ktdf_arch::Link link,
-          mlir::ktdf_arch::LinkDirection direction) -> bool {
-        if (mlir::ktdf_arch::isIncoming(direction))
-          for (mlir::Value source : link.getSources()) add(source, writers);
-        if (mlir::ktdf_arch::isOutgoing(direction))
-          for (mlir::Value target : link.getTargets()) add(target, readers);
-        return true;
-      });
-  if (writers.empty() || readers.empty()) return false;
-  return llvm::none_of(
-      writers, [&](mlir::Attribute unit) { return readers.contains(unit); });
-}
-
 /// True iff every dynamic-size SSA operand of `alloc` is defined at a location
 /// that dominates `insertion_point_op` (using strict op-level dominance —
 /// "defined before" `insertion_point_op` in any common enclosing block).
@@ -138,8 +97,8 @@ bool dynamicSizesDominate(mlir::memref::AllocOp alloc,
 /// std::nullopt on rejection (with a reason logged via LDBG).
 std::optional<CandidateShape> checkBufferShape(
     mlir::ktdf::PrivateOp private_op, unsigned slot,
-    mlir::Operation* hoist_target, const arch_view::MemoryTree& memory_tree,
-    const mlir::ktdf_arch::ResourceKinds& kinds,
+    mlir::Operation* hoist_target,
+    const scheduler::arch_view::MemoryTree& memory_tree,
     const mlir::DominanceInfo& dom) {
   mlir::Value yielded = private_op.getResults()[slot];
 
@@ -150,11 +109,12 @@ std::optional<CandidateShape> checkBufferShape(
     return std::nullopt;
   }
 
-  // b. Memory-space eligibility: a memory written and read by different
-  // units.
+  // b. Memory-space eligibility: an on-chip memory written and read by
+  // different units.
   auto kind = llvm::dyn_cast_if_present<mlir::ktdf_arch::KindAttr>(
       memref_ty.getMemorySpace());
-  if (!kind || !isWrittenAndReadApart(kind, memory_tree, kinds)) {
+  if (!kind || memory_tree.isGlobalMemory(kind) ||
+      !memory_tree.isWrittenAndReadApart(kind)) {
     LDBG(1) << " slot " << slot << " skipped : memory space ineligible ";
     return std::nullopt;
   }
@@ -565,8 +525,6 @@ struct DoubleBufferingPass
     }
     auto& memory_tree =
         device_manager.getOrCreateView<arch_view::MemoryTree>(*device);
-    auto& kinds =
-        device_manager.getOrCreateView<mlir::ktdf_arch::ResourceKinds>(*device);
 
     mlir::DominanceInfo dom(module_op);
 
@@ -594,7 +552,7 @@ struct DoubleBufferingPass
           llvm::SmallVector<CandidateShape> shapes;
           for (unsigned slot = 0; slot < private_op.getNumResults(); ++slot) {
             auto shape = checkBufferShape(private_op, slot, hoist_target,
-                                          memory_tree, kinds, dom);
+                                          memory_tree, dom);
             if (shape.has_value()) {
               shapes.push_back(*shape);
             }
