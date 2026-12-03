@@ -181,6 +181,12 @@ auto isSupportedReductionInit(mlir::Value init) -> bool;
 /// recognizes, or a single `math.fma` of the two inputs and the output.
 auto isContraction(mlir::linalg::LinalgOp op) -> bool;
 
+/// Determines whether \p value is provably a multiple of \p factor . Looks
+/// through `arith.muli` (either operand a multiple) and `arith.addi` (both
+/// operands multiples); anything else is not provable and yields false.
+[[nodiscard]] auto isMultipleOf(mlir::OpFoldResult value, int64_t factor)
+    -> bool;
+
 }  // namespace mlir::ktdf
 
 #endif  // DATAFLOW_SCHEDULER_DIALECT_KTDF_UTILS_UTILS_H_
