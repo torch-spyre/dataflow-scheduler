@@ -105,8 +105,11 @@ static scheduler::ResourceType resolveUnitKind(
   return mlir::dyn_cast<scheduler::ResourceType>(units->getValue().front());
 }
 
-/// Compute the smallest legal transfer granularity in elements that covers
-/// @p elements of @p elem_type from/to @p memory_space using @p feature .
+/// Compute the transfer granularity in elements for @p elements of
+/// @p elem_type from/to @p memory_space using @p feature : the smallest legal
+/// access that covers them all, widened to if larger. A transfer larger than
+/// any one access takes several, and then it is the largest access the unit
+/// makes, which is the most one time step can move.
 template <typename FeatureT>
 static int64_t computeGranularity(int64_t elements, mlir::Type elem_type,
                                   mlir::Attribute memory_space,
@@ -128,12 +131,18 @@ static int64_t computeGranularity(int64_t elements, mlir::Type elem_type,
   const size_t words_requested = (bytes_requested + word_size - 1) / word_size;
 
   auto best = granularity_list.fitAccess(words_requested);
-  if (!best) return elements;
+  const bool covered = static_cast<bool>(best);
+  if (!covered) {
+    for (auto access : granularity_list.getValue())
+      if (!best || access.getSizeInWords() > best.getSizeInWords())
+        best = access;
+    if (!best) return elements;
+  }
 
   const size_t granule_bytes = best.getSizeInWords() * word_size;
   const int64_t granule_elements =
       static_cast<int64_t>(granule_bytes / elem_bytes);
-  return std::max(granule_elements, elements);
+  return covered ? std::max(granule_elements, elements) : granule_elements;
 }
 
 /// Widen the innermost source and destination sizes of @p transfer from
