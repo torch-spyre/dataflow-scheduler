@@ -105,11 +105,11 @@ static scheduler::ResourceType resolveUnitKind(
   return mlir::dyn_cast<scheduler::ResourceType>(units->getValue().front());
 }
 
-/// Compute the transfer granularity in elements for @p elements of
-/// @p elem_type from/to @p memory_space using @p feature : the smallest legal
-/// access that covers them all, widened to if larger. A transfer larger than
-/// any one access takes several, and then it is the largest access the unit
-/// makes, which is the most one time step can move.
+/// Computes the transfer granularity in elements for @p elements of
+/// @p elem_type from/to @p memory_space using @p feature. A transfer that one
+/// access covers gets the smallest such access, even when it is larger than
+/// the transfer. A larger transfer takes several, so it gets the largest
+/// access the unit makes.
 template <typename FeatureT>
 static int64_t computeGranularity(int64_t elements, mlir::Type elem_type,
                                   mlir::Attribute memory_space,
