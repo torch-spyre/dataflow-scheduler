@@ -110,9 +110,14 @@ struct KTDFLowToDFIRPass
 
     // The run's symbols, numbered once for the whole module: nothing sets a
     // range of ids aside, so two functions cannot each start from the top. This
-    // also declares in the IR which symbol each of the run's inputs is, which
-    // is what lets a consumer read the numbering rather than work it out again.
-    SymbolAllocator symbols(module_op);
+    // also declares in the IR which symbol each of the run's inputs and launch
+    // loop variables that a program reads is, which is what lets a consumer
+    // read the numbering rather than work it out again. It fails where a kernel
+    // passes a program a value no symbol can be written for, having said so.
+    mlir::FailureOr<SymbolAllocator> allocated =
+        SymbolAllocator::build(module_op);
+    if (mlir::failed(allocated)) return signalPassFailure();
+    SymbolAllocator& symbols = *allocated;
 
     llvm::SmallVector<mlir::func::FuncOp, 4> funcs;
     module_op.walk([&](mlir::func::FuncOp func) { funcs.push_back(func); });
@@ -129,8 +134,21 @@ struct KTDFLowToDFIRPass
       if (mlir::failed(discoverUnitTypes(split.work_ops, components))) {
         return signalPassFailure();
       }
+      // Units come from execute_on ops, which are wrapped into program units
+      // here, and from program units already built, which are left as they
+      // are: wrapping those again would nest them.
+      bool has_execute_on =
+          llvm::any_of(split.work_ops, [](mlir::Operation* op) {
+            return op
+                ->walk([](mlir::ktdf_lowering::ExecuteOnOp) {
+                  return mlir::WalkResult::interrupt();
+                })
+                .wasInterrupted();
+          });
       if (components.empty()) {
         LDBG(1) << "  no ktdf_lowering.execute_on ops; skipping function";
+      } else if (!has_execute_on) {
+        LDBG(1) << "  program units already built; not wrapping them again";
       } else {
         if (mlir::failed(buildProgramUnits(func, split.work_ops, components))) {
           return signalPassFailure();
