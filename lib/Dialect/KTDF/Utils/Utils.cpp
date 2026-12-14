@@ -40,6 +40,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
@@ -365,4 +366,23 @@ auto mlir::ktdf::isContraction(linalg::LinalgOp op) -> bool {
   const bool factors = (fma.getA() == lhs && fma.getB() == rhs) ||
                        (fma.getA() == rhs && fma.getB() == lhs);
   return factors && fma.getC() == body->getArgument(2);
+}
+
+auto mlir::ktdf::isMultipleOf(OpFoldResult value, int64_t factor) -> bool {
+  if (const auto constant = getConstantIntValue(value); constant) {
+    return *constant % factor == 0;
+  }
+  auto op = llvm::dyn_cast<Value>(value);
+  if (!op) {
+    return false;
+  }
+  if (auto mul = op.getDefiningOp<arith::MulIOp>(); mul) {
+    return isMultipleOf(mul.getLhs(), factor) ||
+           isMultipleOf(mul.getRhs(), factor);
+  }
+  if (auto add = op.getDefiningOp<arith::AddIOp>(); add) {
+    return isMultipleOf(add.getLhs(), factor) &&
+           isMultipleOf(add.getRhs(), factor);
+  }
+  return false;
 }

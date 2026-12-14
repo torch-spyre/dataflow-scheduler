@@ -26,6 +26,8 @@
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/LogicalResult.h>
 #include <mlir/Dialect/Affine/ViewLikeInterfaceUtils.h>
+#include <mlir/Dialect/Arith/IR/Arith.h>
+#include <mlir/Dialect/MemRef/IR/MemRef.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/Dialect/Utils/ReshapeOpsUtils.h>
 #include <mlir/Dialect/Utils/StaticValueUtils.h>
@@ -52,6 +54,7 @@
 
 #include "dataflow-scheduler/Conversion/backend/ScheduleIRToDFIR/KTDFLowToDFIR/DataTransferLowering.h"
 #include "dataflow-scheduler/Dialect/KTDF/KTDF.h"
+#include "dataflow-scheduler/Dialect/KTDF/Utils/Utils.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/KTDFArchAttributes.h"
 #include "dataflow-scheduler/Dialect/KTDPLowering/KTDPLowering.h"
 
@@ -675,6 +678,80 @@ void scheduler::populateKTDPTilingPatterns(mlir::RewritePatternSet& patterns,
 
 namespace {
 
+/// Gives a splat load the readable extent of the view it reads.
+///
+/// A splat reads one element, so bufferization shapes @p source like the access
+/// tile, with a single element along its innermost dimension. The hardware may
+/// have to read a wider granule of that dimension (see splat legalization),
+/// which is still within the buffer the tile was cut from. This reinterprets
+/// that buffer from the same offset, with the innermost dimension extending to
+/// the end of the row.
+///
+/// The column the view starts at is not kept by `memref.reinterpret_cast`, but
+/// is part of its flat offset. It is only recovered for contiguous row-major
+/// sources, where it is the offset modulo the row stride.
+///
+/// @return The widened view, or @p source if it can not be widened.
+[[nodiscard]] auto widenSplatSource(mlir::RewriterBase& rewriter, MemRef source)
+    -> MemRef {
+  auto cast = source.getDefiningOp<mlir::memref::ReinterpretCastOp>();
+  if (!cast) {
+    return source;
+  }
+  const auto type = source.getType();
+  const auto base_type =
+      llvm::dyn_cast<mlir::MemRefType>(cast.getSource().getType());
+  if (!base_type || !base_type.getLayout().isIdentity() ||
+      base_type.getRank() != type.getRank() || type.getRank() == 0) {
+    return source;
+  }
+
+  // The innermost dimension has to be contiguous, and the rows before it have
+  // to be laid out right after each other.
+  const auto inner = static_cast<size_t>(type.getRank() - 1);
+  const auto strides = cast.getConstifiedMixedStrides();
+  const auto row_length = base_type.getDimSize(inner);
+  if (type.getDimSize(inner) != 1 ||
+      !mlir::isConstantIntValue(strides[inner], 1) ||
+      mlir::ShapedType::isDynamic(row_length)) {
+    return source;
+  }
+  std::optional<int64_t> row_stride;
+  if (inner > 0) {
+    row_stride = mlir::getConstantIntValue(strides[inner - 1]);
+    if (!row_stride || *row_stride != row_length) {
+      return source;
+    }
+  }
+
+  // Locate the column the view starts at.
+  const auto offset = cast.getConstifiedMixedOffset();
+  int64_t start = 0;
+  if (const auto constant = mlir::getConstantIntValue(offset); constant) {
+    start = row_stride ? *constant % *row_stride : *constant;
+  } else if (!row_stride || !mlir::ktdf::isMultipleOf(offset, *row_stride)) {
+    return source;
+  }
+
+  const int64_t extent = row_length - start;
+  if (extent <= 1) {
+    return source;
+  }
+
+  llvm::SmallVector<int64_t> shape(type.getShape());
+  shape[inner] = extent;
+  mlir::OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointAfter(cast);
+  return mlir::memref::ReinterpretCastOp::create(
+             rewriter, cast.getLoc(),
+             mlir::MemRefType::get(shape, type.getElementType(),
+                                   type.getLayout(), type.getMemorySpace()),
+             cast.getSource(), offset,
+             mlir::getAsIndexOpFoldResult(rewriter.getContext(), shape),
+             strides)
+      .getResult();
+}
+
 struct LowerLoadToFifo : mlir::OpRewritePattern<mlir::ktdf::WriteToFifoOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -705,10 +782,17 @@ struct LowerLoadToFifo : mlir::OpRewritePattern<mlir::ktdf::WriteToFifoOp> {
     }
     const auto& [source_map, source_offsets, source_sizes] = *source;
 
+    // Depending on the hardware, a splat may have to be served by a wider read
+    // than the single element it asks for (see splat legalization, which
+    // decides this later and rejects a source that is too small). The width is
+    // not known here, so expose the rest of the row the tile was cut from.
+    const auto transfer_source =
+        is_splat ? widenSplatSource(rewriter, memref) : memref;
+
     auto transfer = mlir::ktdf::DataTransferOp::create(
-        rewriter, rewriter.getFusedLoc({load.getLoc(), write.getLoc()}), memref,
-        source_map, source_offsets, source_sizes, write.getFifoSlot(), {}, {},
-        load.getMixedSizes(),
+        rewriter, rewriter.getFusedLoc({load.getLoc(), write.getLoc()}),
+        transfer_source, source_map, source_offsets, source_sizes,
+        write.getFifoSlot(), {}, {}, load.getMixedSizes(),
         is_splat ? mlir::ktdf::TransferMode::Splat
                  : mlir::ktdf::TransferMode::Copy);
     transfer->setDiscardableAttrs(load->getRawDictionaryAttrs());
