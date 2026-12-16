@@ -37,6 +37,10 @@
 /// (an indirect-index memref or data-tensor base or stride that is not a
 /// compile-time constant), forwarded from @<name>'s own call site.
 ///
+/// On a grid of several tiles the buffer holds a region for every tile: each
+/// tile stores to, and reads back from, the region at that address displaced by
+/// its own linear tile id, so that it reads the addresses it resolved itself.
+///
 /// Each candidate is handled in two phases.  analyzeCandidate() and the helpers
 /// it calls are pure: they validate the input and derive everything the rewrite
 /// will need, but mutate nothing.  splitCandidate() then drives the three
@@ -262,9 +266,9 @@ static void collectBlockArgDependencies(Value val, IRMapping& mapper,
 // IR builders shared by the two halves of the split
 //===----------------------------------------------------------------------===//
 
-/// Builds the ktdp.construct_memory_view spanning the whole address buffer,
-/// which lives in global memory at the offset, in entries, @p base_offset
-/// holds.
+/// Builds the ktdp.construct_memory_view spanning one tile's region of the
+/// address buffer, which lives in global memory at the offset, in entries,
+/// @p base_offset holds.
 ///
 /// Nothing is threaded between the two halves of the split but that address, so
 /// each rebuilds this view for itself.  Both model it on @p idx_view: the
@@ -291,6 +295,62 @@ static Value createAddressBufferView(OpBuilder& builder, Location loc,
              /*memory_space=*/global_mem_space,
              /*coordinate_set=*/idx_view.getCoordinateSetAttr())
       .getResult();
+}
+
+/// The extents of @p func's `grid` attribute, empty when it has none (or one
+/// this cannot read), which stands for a single tile.
+static SmallVector<int64_t> getGridExtents(func::FuncOp func) {
+  SmallVector<int64_t> extents;
+  auto grid = func->getAttrOfType<ArrayAttr>("grid");
+  if (!grid) return extents;
+  for (Attribute extent : grid) {
+    auto int_extent = dyn_cast<IntegerAttr>(extent);
+    if (!int_extent) return {};
+    extents.push_back(int_extent.getInt());
+  }
+  return extents;
+}
+
+/// The number of tiles @p func's grid runs on.
+static int64_t getGridSize(func::FuncOp func) {
+  int64_t size = 1;
+  for (int64_t extent : getGridExtents(func)) size *= extent;
+  return size;
+}
+
+/// Builds the offset, in entries, at which the address buffer of the tile
+/// running this code starts.
+///
+/// Every tile of the grid resolves the addresses of its own index slice, and
+/// its gather reads that same slice back, so each tile needs a buffer region of
+/// its own: with one buffer, the tiles overwrite one another's addresses and
+/// every tile gathers with whichever slice was written last.  The regions are
+/// laid out one after the other, @p per_tile_entries apart, starting at
+/// @p base_offset, so that the tile with linear id `i` starts at
+/// `base_offset + i * per_tile_entries`.  The linear id is the row-major
+/// linearization of the tile id over the grid.
+///
+/// A single-tile grid has one region, and the offset is the constant it always
+/// was, so a kernel that does not run on several tiles is left as it was.
+static Value createAddressBufferOffset(OpBuilder& builder, Location loc,
+                                       func::FuncOp func, int64_t base_offset,
+                                       int64_t per_tile_entries) {
+  Value base = arith::ConstantIndexOp::create(builder, loc, base_offset);
+  SmallVector<int64_t> extents = getGridExtents(func);
+  if (getGridSize(func) <= 1) return base;
+
+  SmallVector<Type> id_types(extents.size(), builder.getIndexType());
+  auto tile_id = ktdp::GetComputeTileIdOp::create(builder, loc, id_types);
+  Value linear = tile_id.getResult()[0];
+  for (size_t dim = 1; dim < extents.size(); ++dim) {
+    Value extent = arith::ConstantIndexOp::create(builder, loc, extents[dim]);
+    linear = arith::MulIOp::create(builder, loc, linear, extent);
+    linear =
+        arith::AddIOp::create(builder, loc, linear, tile_id.getResult()[dim]);
+  }
+  Value stride = arith::ConstantIndexOp::create(builder, loc, per_tile_entries);
+  Value offset = arith::MulIOp::create(builder, loc, linear, stride);
+  return arith::AddIOp::create(builder, loc, base, offset);
 }
 
 /// Builds a ktdp.construct_access_tile covering every element of
@@ -923,7 +983,7 @@ static Value convertElementsToWords(OpBuilder& builder, Location loc,
 ///   - turns the indices into flat absolute word addresses with
 ///     spyreop.idx32toaddr
 ///   - stores those addresses into the address buffer at @p addr_buf_base,
-///     an offset in entries into global memory
+///     an offset in entries into global memory, plus this tile's region
 ///
 /// Returns the function's final symbol name, which the caller must hand to
 /// updateOrchestrator() so the call site names the same symbol.
@@ -1035,10 +1095,11 @@ static std::string buildIdxToAddrModule(ModuleOp child_module,
     if (elem_base == elem_stride) break;
   }
 
-  Value addr_buf_base_const = arith::ConstantIndexOp::create(
-      builder, loc, static_cast<int64_t>(addr_buf_base));
+  Value addr_buf_region_base = createAddressBufferOffset(
+      builder, loc, new_func, static_cast<int64_t>(addr_buf_base),
+      ShapedType::getNumElements(idx_shape));
   Value addr_buf_view = createAddressBufferView(
-      builder, loc, idx_view_clone, addr_buf_base_const, compute_type);
+      builder, loc, idx_view_clone, addr_buf_region_base, compute_type);
 
   // Load the raw indices out of the indirect-index memref.  ktdp.load only
   // verifies shapes, so asking for compute_type elements out of a view whose
@@ -1147,8 +1208,9 @@ static void rewriteGatherScatterModule(
   // Insert everything immediately before the indirect op, so that it is all in
   // scope for the replacement.
   OpBuilder builder(indirect_op);
-  Value addr_buf_base_const = arith::ConstantIndexOp::create(
-      builder, loc, static_cast<int64_t>(addr_buf_base));
+  Value addr_buf_region_base = createAddressBufferOffset(
+      builder, loc, func, static_cast<int64_t>(addr_buf_base),
+      ShapedType::getNumElements(idx_shape));
   Value iab_base_const = arith::ConstantIndexOp::create(
       builder, loc, static_cast<int64_t>(iab_base));
 
@@ -1172,7 +1234,7 @@ static void rewriteGatherScatterModule(
   // Copy the addresses @<name>_idx_to_addr resolved into the IAB, reading them
   // back out of global memory through a view of the very same buffer.
   Value addr_buf_view = createAddressBufferView(
-      builder, loc, idx_view, addr_buf_base_const, compute_type);
+      builder, loc, idx_view, addr_buf_region_base, compute_type);
 
   Value c0 = arith::ConstantIndexOp::create(builder, loc, 0);
   Value addr_buf_tile = createFullAccessTile(builder, loc, addr_buf_view,
@@ -1347,8 +1409,11 @@ static LogicalResult splitCandidate(const SplitCandidate& candidate,
   // width doubles as its alignment requirement.  resolveAddressBufferInfo()
   // rejected any non-integer entry type, so the size is known here.
   const size_t entry_bytes = *tryGetSizeInBytes(addr_info.compute_type);
+  // The buffer holds a region of that size for every tile of the grid: each
+  // tile resolves, and later reads back, the addresses of its own index slice.
   const size_t size_bytes =
-      static_cast<size_t>(candidate.idx_type.getNumElements()) * entry_bytes;
+      static_cast<size_t>(candidate.idx_type.getNumElements()) * entry_bytes *
+      static_cast<size_t>(getGridSize(func));
   auto addr_buf_base = memory_tracker.allocate(addr_info.global_resource,
                                                size_bytes, entry_bytes);
   if (!addr_buf_base) {
