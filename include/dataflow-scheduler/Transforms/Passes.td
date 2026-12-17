@@ -36,6 +36,60 @@ def PathExpansionPass : Pass<"path-expansion", "mlir::ModuleOp"> {
   let constructor = "::scheduler::createPathExpansionPass()";
 }
 
+def MulticastCreationPass : Pass<"multicast-creation", "mlir::ModuleOp"> {
+  let summary = "Make transfers that several compute tiles read identically multicast";
+  let description = [{
+    Finds `ktdf.data_transfer`s from global memory into per-core memory whose
+    source (address and shape) is the same on several compute tiles, and makes
+    them multicast. For each such transfer, the tiles of the function's `grid`
+    are grouped by their source. If every group has at least `min-group-size`
+    tiles, one `ktdf.construct_compute_tile_group` and one memory-to-core
+    `ktdf.construct_multicast_group` are inserted per group, and the groups
+    are set as the transfer's `multicast_info`. Otherwise the transfer is left
+    unchanged.
+
+    The pass is an optimization: every transfer it does not prove
+    multicast-able is left as it is. It runs right after path expansion,
+    where the global-to-per-core hop is an explicit transfer.
+
+    A per-core source of another core (a distributed memory view) that would
+    form groups is core-to-core multicast, which is not supported yet: the
+    pass fails with an error.
+  }];
+  let options = [
+    Option<"minGroupSize", "min-group-size", "unsigned", /*default=*/"2",
+           "Smallest number of tiles a multicast group may have">
+  ];
+  let dependentDialects = ["mlir::ktdf::KTDFDialect"];
+  let constructor = "::scheduler::createMulticastCreationPass()";
+}
+
+def MulticastGroupAssignmentPass
+    : Pass<"multicast-group-assignment", "mlir::ModuleOp"> {
+  let summary = "Give multicast groups their ids and place them for lowering";
+  let description = [{
+    Runs right before `ktdf-to-ktdflowering`, which carries its result through
+    untouched. Per function:
+
+    - checks that every `multicast_info` operand of a `ktdf.data_transfer` is
+      a `ktdf.construct_multicast_group`, and that the transfer is inside a
+      `ktdf.stage`;
+    - replaces each `ktdf.construct_multicast_group` with an operand-free
+      `ktdf_lowering.construct_multicast_group`s, with the points of its
+      compute-tile groups as attributes, and erases the compute-tile groups.
+      Groups with the same producer and the same set of consumers share a
+      `group_id`; the ids are dense from 0, in program order. A producer is
+      carried through, for the lowering to DFIR to reject;
+    - checks the number of ids against the device's limit on multicast groups
+      (there is none until `ktdf_arch` describes one);
+    - puts a copy of each group right before each transfer that uses it,
+      since the hardware (re)initialises a group's state for the transfer that
+      follows. Unused groups are erased.
+  }];
+  let dependentDialects = ["mlir::ktdf_lowering::KTDFLoweringDialect"];
+  let constructor = "::scheduler::createMulticastGroupAssignmentPass()";
+}
+
 def NormalizeGridTo1DPass : Pass<"normalize-grid-to-1d", "mlir::ModuleOp"> {
   let summary = "Flatten N-D grids to 1-D and delinearize compute tile ids";
   let description = [{
@@ -43,7 +97,9 @@ def NormalizeGridTo1DPass : Pass<"normalize-grid-to-1d", "mlir::ModuleOp"> {
     1-D entry equal to the row-major product of its dimensions, and converts
     the matching multi-result `ktdp.get_compute_tile_id` into a single-result
     flat id whose original per-dimension coordinates are reconstructed with
-    row-major `arith.divui`/`arith.remui`. 1-D grids pass through unchanged.
+    row-major `arith.divui`/`arith.remui`. Each `ktdf.construct_compute_tile_group`
+    in the function gets its N-D points replaced by 1-D flat points, numbered
+    the same row-major way. 1-D grids pass through unchanged.
   }];
   let constructor = "::scheduler::createNormalizeGridTo1DPass()";
   let dependentDialects = [
